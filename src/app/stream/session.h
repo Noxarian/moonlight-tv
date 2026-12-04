@@ -94,6 +94,10 @@ void session_screen_keyboard_closed(session_t *session);
 
 void session_set_mouse_grab(session_t *session, bool grab);
 
+void session_set_keyboard_grab(session_t *session, bool grab);
+
+void session_set_focused(session_t *session, bool focused);
+
 bool session_accepting_input(session_t *session);
 
 void streaming_display_size(session_t *session, short width, short height);

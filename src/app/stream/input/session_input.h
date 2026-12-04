@@ -52,6 +52,11 @@ typedef struct stream_input_t {
 #endif
 #if TARGET_WEBOS
     keyboard_evdev_t *keyboard_evdev;
+    /* Keyboards are only captured while the stream is shown full screen and the window has
+     * focus. Main thread only. */
+    struct {
+        bool wanted, focus_lost;
+    } keyboard_grab;
 #endif
 } stream_input_t;
 
@@ -75,6 +80,10 @@ void session_input_screen_keyboard_opened(stream_input_t *input);
 void session_input_screen_keyboard_closed(stream_input_t *input);
 
 void session_input_set_mouse_grab(stream_input_t *input, bool grab);
+
+void session_input_set_keyboard_grab(stream_input_t *input, bool grab);
+
+void session_input_set_focused(stream_input_t *input, bool focused);
 
 void stream_input_send_gamepad_arrive(const stream_input_t *input, app_gamepad_state_t *gamepad);
 
