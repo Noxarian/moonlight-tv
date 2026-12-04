@@ -33,6 +33,12 @@
 #define TOUCHPAD_MOUSE_BASE_SPEED 16.0f
 #define TOUCHPAD_SCROLL_FINGER_SCALE 600.0f
 
+#if TARGET_WEBOS
+static void update_keyboard_grab(stream_input_t *input) {
+    keyboard_evdev_set_active(input->keyboard_evdev, input->keyboard_grab.wanted && !input->keyboard_grab.focus_lost);
+}
+#endif
+
 void session_input_init(stream_input_t *input, session_t *session, app_input_t *app_input,
                         const session_config_t *config) {
     input->session = session;
@@ -56,8 +62,11 @@ void session_input_init(stream_input_t *input, session_t *session, app_input_t *
 #endif
 #if TARGET_WEBOS
     // The compositor keeps some keys (e.g. the super key) whatever access policy we ask for,
-    // so take physical keyboards away from it for the duration of the stream.
+    // so take physical keyboards away from it while the stream is in front (see
+    // session_input_set_keyboard_grab).
     input->keyboard_evdev = NULL;
+    input->keyboard_grab.wanted = false;
+    input->keyboard_grab.focus_lost = false;
     if (!config->view_only && app_configuration->syskey_capture) {
         input->keyboard_evdev = keyboard_evdev_start();
     }
@@ -133,5 +142,25 @@ void session_input_set_mouse_grab(stream_input_t *input, bool grab) {
 #else
     (void) input;
     (void) grab;
+#endif
+}
+
+void session_input_set_keyboard_grab(stream_input_t *input, bool grab) {
+#if TARGET_WEBOS
+    input->keyboard_grab.wanted = grab;
+    update_keyboard_grab(input);
+#else
+    (void) input;
+    (void) grab;
+#endif
+}
+
+void session_input_set_focused(stream_input_t *input, bool focused) {
+#if TARGET_WEBOS
+    input->keyboard_grab.focus_lost = !focused;
+    update_keyboard_grab(input);
+#else
+    (void) input;
+    (void) focused;
 #endif
 }

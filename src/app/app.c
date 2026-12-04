@@ -160,6 +160,9 @@ static int app_event_filter(void *userdata, SDL_Event *event) {
             switch (event->window.event) {
                 case SDL_WINDOWEVENT_FOCUS_GAINED:
                     app->focused = true;
+                    if (app->session != NULL) {
+                        session_set_focused(app->session, true);
+                    }
                     break;
                 case SDL_WINDOWEVENT_FOCUS_LOST:
                     commons_log_debug("SDL", "Window event SDL_WINDOWEVENT_FOCUS_LOST");
@@ -170,6 +173,10 @@ static int app_event_filter(void *userdata, SDL_Event *event) {
                     }
 #endif
                     app->focused = false;
+                    if (app->session != NULL) {
+                        // Hand keyboards back to the TV while something else is in front.
+                        session_set_focused(app->session, false);
+                    }
                     break;
                 case SDL_WINDOWEVENT_SIZE_CHANGED:
                     lv_app_display_resize(lv_disp_get_default(), event->window.data1, event->window.data2);

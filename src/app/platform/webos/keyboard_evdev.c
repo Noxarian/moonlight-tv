@@ -2,6 +2,12 @@
  * Exclusive keyboard grab for webOS. Based on the approach used by the aurora-tv fork
  * (src/app/platform/webos/keyboard_evdev.c), but keys are posted back to SDL instead of
  * being sent to the host directly, so everything downstream of SDL keeps working.
+ *
+ * The reader thread owns the grabbed devices. It rescans /dev/input every couple of seconds
+ * while capture is on, so keyboards connected mid-stream, or Bluetooth keyboards that went to
+ * sleep and reconnected under a new event node, are taken too. When capture is switched off
+ * (overlay open, window lost focus, stream closing) it releases every device and posts key
+ * ups for whatever was still held.
  */
 #include "keyboard_evdev.h"
 
@@ -21,18 +27,62 @@
 
 #include <SDL.h>
 
+#include <sys/stat.h>
+
 #define KBD_EVDEV_MAX_FDS 8
+#define KBD_EVDEV_MAX_REJECTED 64
 #define KBD_EVDEV_BUSY_MS 250u
+/* How often /dev/input is looked at again for keyboards that were connected (or woke up
+ * and reconnected, as Bluetooth keyboards do) after the grab started. */
+#define KBD_EVDEV_RESCAN_MS 2000u
+/* A keyboard found with a key held down is taken once its keys are up; look again soon. */
+#define KBD_EVDEV_RETRY_MS 100u
+/* ...but not forever: a device that keeps reporting a key down is taken after this long. */
+#define KBD_EVDEV_DEFER_MAX_MS 3000u
 /* Stored in SDL_Keysym.unused, which SDL itself always leaves at 0. */
 #define KBD_EVDEV_MARKER 0x45564b42u /* "EVKB" */
+#define KBD_EVDEV_KEY_BYTES ((KEY_MAX / 8) + 1)
+
+/* A device node, by identity rather than by path: event node numbers are reused when a
+ * device goes away and another one (or the same one, reconnected) comes back. */
+typedef struct kbd_node_t {
+    dev_t rdev;
+    ino_t ino;
+} kbd_node_t;
+
+typedef struct kbd_dev_t {
+    int fd;
+    kbd_node_t node;
+    char path[64];
+    char name[64];
+    /* Keys this device has pressed and not released yet, by Linux key code. */
+    unsigned char held[KBD_EVDEV_KEY_BYTES];
+} kbd_dev_t;
 
 struct keyboard_evdev_t {
-    int fds[KBD_EVDEV_MAX_FDS];
-    int nfds;
+    /* Owned by the reader thread. */
+    kbd_dev_t devs[KBD_EVDEV_MAX_FDS];
+    int ndevs;
+    /* Nodes that are definitely not keyboards. */
+    kbd_node_t rejected[KBD_EVDEV_MAX_REJECTED];
+    int nrejected;
+    /* Keyboards that could not be opened or grabbed yet (retried every scan, warned about once). */
+    kbd_node_t failed[KBD_EVDEV_MAX_REJECTED];
+    int nfailed;
+    bool active_applied;
+    bool retry_soon;
+    /* When grabbing was first put off because of a held key (0: not waiting). */
+    Uint32 defer_since;
+    Uint32 last_scan_ticks;
+
+    /* Shared with the main thread. */
     SDL_Thread *thread;
+    /* Held by the caller (until keyboard_evdev_stop) and by the reader thread. */
+    SDL_atomic_t refs;
     SDL_atomic_t running;
+    SDL_atomic_t active;
+    int wake[2];
     volatile Uint32 last_event_ticks;
-    SDL_Keymod mods;
 };
 
 static inline bool has_bit(const unsigned char *bits, unsigned bit) {
@@ -214,34 +264,36 @@ static SDL_Scancode linux_key_to_scancode(unsigned code) {
     }
 }
 
-static SDL_Keymod scancode_to_mod(SDL_Scancode scancode) {
-    switch (scancode) {
-        case SDL_SCANCODE_LCTRL: return KMOD_LCTRL;
-        case SDL_SCANCODE_RCTRL: return KMOD_RCTRL;
-        case SDL_SCANCODE_LSHIFT: return KMOD_LSHIFT;
-        case SDL_SCANCODE_RSHIFT: return KMOD_RSHIFT;
-        case SDL_SCANCODE_LALT: return KMOD_LALT;
-        case SDL_SCANCODE_RALT: return KMOD_RALT;
-        case SDL_SCANCODE_LGUI: return KMOD_LGUI;
-        case SDL_SCANCODE_RGUI: return KMOD_RGUI;
-        default: return KMOD_NONE;
+static SDL_Keymod held_mods(const keyboard_evdev_t *kbd) {
+    static const struct {
+        unsigned code;
+        SDL_Keymod mod;
+    } mods[] = {
+            {KEY_LEFTCTRL,   KMOD_LCTRL},
+            {KEY_RIGHTCTRL,  KMOD_RCTRL},
+            {KEY_LEFTSHIFT,  KMOD_LSHIFT},
+            {KEY_RIGHTSHIFT, KMOD_RSHIFT},
+            {KEY_LEFTALT,    KMOD_LALT},
+            {KEY_RIGHTALT,   KMOD_RALT},
+            {KEY_LEFTMETA,   KMOD_LGUI},
+            {KEY_RIGHTMETA,  KMOD_RGUI},
+    };
+    unsigned result = KMOD_NONE;
+    for (int i = 0; i < kbd->ndevs; i++) {
+        for (size_t j = 0; j < SDL_arraysize(mods); j++) {
+            if (has_bit(kbd->devs[i].held, mods[j].code)) {
+                result |= mods[j].mod;
+            }
+        }
     }
+    return (SDL_Keymod) result;
 }
 
-static void handle_key_event(keyboard_evdev_t *kbd, const struct input_event *ev) {
-    if (ev->type != EV_KEY || ev->value == 2) {
-        /* value 2 is kernel autorepeat; the stream ignores repeats and the UI makes its own. */
+static void post_key(keyboard_evdev_t *kbd, SDL_Scancode scancode, bool down) {
+    if (!SDL_AtomicGet(&kbd->running)) {
+        /* Stopping: the session is going away, and the main thread may be holding the SDL
+         * event queue lock (keyboard_evdev_stop runs from the event filter). */
         return;
-    }
-    SDL_Scancode scancode = linux_key_to_scancode(ev->code);
-    if (scancode == SDL_SCANCODE_UNKNOWN) {
-        return;
-    }
-    bool down = ev->value != 0;
-    SDL_Keymod mod = scancode_to_mod(scancode);
-    if (mod != KMOD_NONE) {
-        /* Like SDL, the modifier state of a modifier key event already includes that key. */
-        kbd->mods = (SDL_Keymod) (down ? (kbd->mods | mod) : (kbd->mods & ~mod));
     }
     kbd->last_event_ticks = SDL_GetTicks();
 
@@ -252,92 +304,340 @@ static void handle_key_event(keyboard_evdev_t *kbd, const struct input_event *ev
     event.key.repeat = 0;
     event.key.keysym.scancode = scancode;
     event.key.keysym.sym = SDL_GetKeyFromScancode(scancode);
-    event.key.keysym.mod = kbd->mods;
+    /* Like SDL, the modifier state of a modifier key event already includes that key. */
+    event.key.keysym.mod = held_mods(kbd);
     event.key.keysym.unused = KBD_EVDEV_MARKER;
     if (SDL_PushEvent(&event) < 0) {
         commons_log_warn("Input", "Keyboard evdev: failed to post key event: %s", SDL_GetError());
     }
 }
 
-static int keyboard_evdev_thread(void *arg) {
-    keyboard_evdev_t *kbd = arg;
-    while (SDL_AtomicGet(&kbd->running)) {
-        fd_set set;
-        FD_ZERO(&set);
-        int maxfd = -1;
-        for (int i = 0; i < kbd->nfds; i++) {
-            if (kbd->fds[i] < 0) {
-                continue;
-            }
-            FD_SET(kbd->fds[i], &set);
-            if (kbd->fds[i] > maxfd) {
-                maxfd = kbd->fds[i];
-            }
-        }
-        if (maxfd < 0) {
-            break;
-        }
-        struct timeval tv = {.tv_sec = 0, .tv_usec = 200000};
-        if (select(maxfd + 1, &set, NULL, NULL, &tv) <= 0) {
-            continue;
-        }
-        for (int i = 0; i < kbd->nfds; i++) {
-            if (kbd->fds[i] < 0 || !FD_ISSET(kbd->fds[i], &set)) {
-                continue;
-            }
-            struct input_event evs[16];
-            ssize_t n = read(kbd->fds[i], evs, sizeof(evs));
-            if (n < 0) {
-                if (errno == ENODEV) {
-                    /* Keyboard unplugged. */
-                    commons_log_info("Input", "Keyboard evdev: device removed");
-                    close(kbd->fds[i]);
-                    kbd->fds[i] = -1;
-                }
-                continue;
-            }
-            for (size_t j = 0, count = (size_t) n / sizeof(struct input_event); j < count; j++) {
-                handle_key_event(kbd, &evs[j]);
-            }
-        }
+static void handle_key_event(keyboard_evdev_t *kbd, kbd_dev_t *dev, const struct input_event *ev) {
+    if (ev->type != EV_KEY || ev->value == 2 || ev->code > KEY_MAX) {
+        /* value 2 is kernel autorepeat; the stream ignores repeats and the UI makes its own. */
+        return;
     }
-    return 0;
+    SDL_Scancode scancode = linux_key_to_scancode(ev->code);
+    if (scancode == SDL_SCANCODE_UNKNOWN) {
+        return;
+    }
+    bool down = ev->value != 0;
+    unsigned char mask = (unsigned char) (1u << (ev->code % 8));
+    if (down) {
+        dev->held[ev->code / 8] |= mask;
+    } else {
+        /* A key that was already down when the device was grabbed still gets its release
+         * posted: the press went to the host through SDL, the release can only come from here. */
+        dev->held[ev->code / 8] &= (unsigned char) ~mask;
+    }
+    post_key(kbd, scancode, down);
 }
 
-static int open_keyboards(keyboard_evdev_t *kbd) {
+/* Let go of one device: release every key it still holds, so the host does not keep them
+ * pressed (a key held while the grab ends, or while the keyboard disappears, never gets its
+ * key up otherwise), then hand the device back to the compositor. */
+static void release_dev(keyboard_evdev_t *kbd, int index, const char *reason) {
+    kbd_dev_t *dev = &kbd->devs[index];
+    for (unsigned code = 0; code <= KEY_MAX; code++) {
+        if (!has_bit(dev->held, code)) {
+            continue;
+        }
+        dev->held[code / 8] &= (unsigned char) ~(1u << (code % 8));
+        post_key(kbd, linux_key_to_scancode(code), false);
+    }
+    /* Fails harmlessly with ENODEV when the device is already gone. */
+    ioctl(dev->fd, EVIOCGRAB, 0);
+    close(dev->fd);
+    commons_log_info("Input", "Keyboard evdev: released %s (%s): %s", dev->path, dev->name, reason);
+    kbd->ndevs--;
+    if (index != kbd->ndevs) {
+        kbd->devs[index] = kbd->devs[kbd->ndevs];
+    }
+}
+
+static void release_all(keyboard_evdev_t *kbd, const char *reason) {
+    while (kbd->ndevs > 0) {
+        release_dev(kbd, kbd->ndevs - 1, reason);
+    }
+    /* Nothing is grabbed any more, so SDL's own key events are no copies to drop. */
+    kbd->last_event_ticks = 0;
+}
+
+static bool node_equal(kbd_node_t a, kbd_node_t b) {
+    return a.rdev == b.rdev && a.ino == b.ino;
+}
+
+static bool node_in(const kbd_node_t *list, int count, kbd_node_t node) {
+    for (int i = 0; i < count; i++) {
+        if (node_equal(list[i], node)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool node_grabbed(const keyboard_evdev_t *kbd, kbd_node_t node) {
+    for (int i = 0; i < kbd->ndevs; i++) {
+        if (node_equal(kbd->devs[i].node, node)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void node_add(kbd_node_t *list, int *count, kbd_node_t node) {
+    if (*count < KBD_EVDEV_MAX_REJECTED && !node_in(list, *count, node)) {
+        list[(*count)++] = node;
+    }
+}
+
+/* Drop entries for nodes that no longer exist, so a new node taking their place is probed. */
+static void node_prune(kbd_node_t *list, int *count, const kbd_node_t *present, int npresent) {
+    int kept = 0;
+    for (int i = 0; i < *count; i++) {
+        if (node_in(present, npresent, list[i])) {
+            list[kept++] = list[i];
+        }
+    }
+    *count = kept;
+}
+
+static bool any_key_down(int fd) {
+    unsigned char keys[KBD_EVDEV_KEY_BYTES];
+    memset(keys, 0, sizeof(keys));
+    if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0) {
+        return false;
+    }
+    /* Only keys this reader forwards count: a stray vendor, Fn or button bit that never
+     * clears must not keep the keyboard from being taken. */
+    for (unsigned code = 0; code <= KEY_MAX; code++) {
+        if (has_bit(keys, code) && linux_key_to_scancode(code) != SDL_SCANCODE_UNKNOWN) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A key that is down now was pressed through the compositor. Taking the device would hide
+ * its release from the compositor, which would then keep the key down (and repeating). So
+ * wait for the keys to be up, for a while; returns true when the grab should be put off. */
+static bool defer_for_held_key(keyboard_evdev_t *kbd, const char *path, const char *name) {
+    Uint32 now = SDL_GetTicks();
+    if (kbd->defer_since == 0) {
+        kbd->defer_since = now != 0 ? now : 1;
+        commons_log_info("Input", "Keyboard evdev: %s (%s) has a key down, waiting for it to be released",
+                         path, name);
+    }
+    if (SDL_TICKS_PASSED(now, kbd->defer_since + KBD_EVDEV_DEFER_MAX_MS)) {
+        commons_log_warn("Input", "Keyboard evdev: %s (%s) still reports a key down, grabbing anyway", path, name);
+        return false;
+    }
+    kbd->retry_soon = true;
+    return true;
+}
+
+/* Look at /dev/input for keyboards not taken yet. Nodes that are not keyboards are
+ * remembered, so each node is only probed once while it exists. Failures that may be
+ * temporary (permissions not applied yet to a new node, another reader holding a grab, a key
+ * still held down) are retried on the next scan. */
+static void scan_keyboards(keyboard_evdev_t *kbd) {
+    kbd->retry_soon = false;
     DIR *dir = opendir("/dev/input");
     if (dir == NULL) {
         commons_log_warn("Input", "Keyboard evdev: cannot open /dev/input: %s", strerror(errno));
-        return 0;
+        return;
     }
-    int n = 0;
+    kbd_node_t present[KBD_EVDEV_MAX_REJECTED];
+    int npresent = 0;
     struct dirent *ent;
-    while (n < KBD_EVDEV_MAX_FDS && (ent = readdir(dir)) != NULL) {
+    while ((ent = readdir(dir)) != NULL) {
         if (strncmp(ent->d_name, "event", 5) != 0) {
             continue;
         }
         char path[64];
-        snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
+        if ((size_t) snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name) >= sizeof(path)) {
+            continue;
+        }
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISCHR(st.st_mode)) {
+            continue;
+        }
+        kbd_node_t node = {.rdev = st.st_rdev, .ino = st.st_ino};
+        if (npresent < KBD_EVDEV_MAX_REJECTED) {
+            present[npresent++] = node;
+        }
+        if (node_grabbed(kbd, node) || node_in(kbd->rejected, kbd->nrejected, node) ||
+            kbd->ndevs >= KBD_EVDEV_MAX_FDS) {
+            continue;
+        }
+        bool warned = node_in(kbd->failed, kbd->nfailed, node);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
+            /* Usually a node we may never read (not a keyboard). A new node can also be
+             * briefly root-only until udev applies its permissions, so keep trying. */
+            if (!warned) {
+                commons_log_debug("Input", "Keyboard evdev: cannot open %s: %s", path, strerror(errno));
+            }
+            node_add(kbd->failed, &kbd->nfailed, node);
             continue;
         }
         char name[256];
         if (!is_keyboard(fd, name, sizeof(name))) {
             close(fd);
+            node_add(kbd->rejected, &kbd->nrejected, node);
             continue;
         }
-        if (ioctl(fd, EVIOCGRAB, 1) < 0) {
-            commons_log_warn("Input", "Keyboard evdev: EVIOCGRAB failed on %s (%s): %s", path, name,
-                             strerror(errno));
+        /* Checked before grabbing, so waiting for a held key never takes events away from
+         * the compositor: even a short grab would swallow a release that lands in it. */
+        bool held = any_key_down(fd);
+        if (held && defer_for_held_key(kbd, path, name)) {
             close(fd);
             continue;
         }
-        kbd->fds[n++] = fd;
+        if (ioctl(fd, EVIOCGRAB, 1) != 0) {
+            if (!warned) {
+                commons_log_warn("Input", "Keyboard evdev: EVIOCGRAB failed on %s (%s): %s", path, name,
+                                 strerror(errno));
+            }
+            close(fd);
+            node_add(kbd->failed, &kbd->nfailed, node);
+            continue;
+        }
+        /* Checked again for a key pressed between the first check and the grab. (A release
+         * landing in that window of a few system calls reaches only us and cannot be handed
+         * back to the compositor without uinput.) */
+        if (!held && any_key_down(fd) && defer_for_held_key(kbd, path, name)) {
+            ioctl(fd, EVIOCGRAB, 0);
+            close(fd);
+            continue;
+        }
+        kbd_dev_t *dev = &kbd->devs[kbd->ndevs++];
+        SDL_zerop(dev);
+        dev->fd = fd;
+        dev->node = node;
+        SDL_strlcpy(dev->path, path, sizeof(dev->path));
+        SDL_strlcpy(dev->name, name, sizeof(dev->name));
         commons_log_info("Input", "Keyboard evdev: grabbed %s (%s)", path, name);
     }
     closedir(dir);
-    return n;
+
+    if (!kbd->retry_soon) {
+        kbd->defer_since = 0;
+    }
+    node_prune(kbd->rejected, &kbd->nrejected, present, npresent);
+    node_prune(kbd->failed, &kbd->nfailed, present, npresent);
+}
+
+/* Returns false when the device should be dropped (unplugged, switched off, or failing). */
+static bool read_dev(keyboard_evdev_t *kbd, kbd_dev_t *dev) {
+    for (;;) {
+        struct input_event evs[16];
+        ssize_t n = read(dev->fd, evs, sizeof(evs));
+        if (n > 0) {
+            for (size_t j = 0, count = (size_t) n / sizeof(struct input_event); j < count; j++) {
+                handle_key_event(kbd, dev, &evs[j]);
+            }
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return true;
+        }
+        return false;
+    }
+}
+
+static void drain_wake(keyboard_evdev_t *kbd) {
+    char buf[16];
+    while (read(kbd->wake[0], buf, sizeof(buf)) > 0) {
+    }
+}
+
+static void poke(keyboard_evdev_t *kbd) {
+    char c = 1;
+    /* The pipe is non-blocking: if it is full, the thread is already about to wake up. */
+    if (write(kbd->wake[1], &c, 1) < 0 && errno != EAGAIN) {
+        commons_log_warn("Input", "Keyboard evdev: cannot wake reader: %s", strerror(errno));
+    }
+}
+
+static void kbd_unref(keyboard_evdev_t *kbd) {
+    if (SDL_AtomicDecRef(&kbd->refs)) {
+        close(kbd->wake[0]);
+        close(kbd->wake[1]);
+        free(kbd);
+    }
+}
+
+static int keyboard_evdev_thread(void *arg) {
+    keyboard_evdev_t *kbd = arg;
+    while (SDL_AtomicGet(&kbd->running)) {
+        bool active = SDL_AtomicGet(&kbd->active) != 0;
+        if (active != kbd->active_applied) {
+            kbd->active_applied = active;
+            if (active) {
+                /* Probe everything again. */
+                kbd->nrejected = 0;
+                kbd->nfailed = 0;
+                kbd->defer_since = 0;
+                kbd->last_scan_ticks = 0;
+                commons_log_info("Input", "Keyboard evdev: capture on");
+            } else {
+                release_all(kbd, "capture paused");
+                commons_log_info("Input", "Keyboard evdev: capture off");
+            }
+        }
+        Uint32 interval = kbd->retry_soon ? KBD_EVDEV_RETRY_MS : KBD_EVDEV_RESCAN_MS;
+        if (active && (kbd->last_scan_ticks == 0 ||
+                       SDL_TICKS_PASSED(SDL_GetTicks(), kbd->last_scan_ticks + interval))) {
+            scan_keyboards(kbd);
+            kbd->last_scan_ticks = SDL_GetTicks();
+            if (kbd->last_scan_ticks == 0) {
+                kbd->last_scan_ticks = 1;
+            }
+            interval = kbd->retry_soon ? KBD_EVDEV_RETRY_MS : KBD_EVDEV_RESCAN_MS;
+        }
+
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(kbd->wake[0], &set);
+        int maxfd = kbd->wake[0];
+        for (int i = 0; i < kbd->ndevs; i++) {
+            FD_SET(kbd->devs[i].fd, &set);
+            if (kbd->devs[i].fd > maxfd) {
+                maxfd = kbd->devs[i].fd;
+            }
+        }
+        /* While active, wake up in time for the next scan; otherwise only the wake pipe matters. */
+        Uint32 wait_ms = 1000;
+        if (active) {
+            Uint32 elapsed = SDL_GetTicks() - kbd->last_scan_ticks;
+            wait_ms = elapsed >= interval ? 0 : interval - elapsed;
+        }
+        struct timeval tv = {.tv_sec = (long) (wait_ms / 1000), .tv_usec = (long) (wait_ms % 1000) * 1000};
+        int ready = select(maxfd + 1, &set, NULL, NULL, &tv);
+        if (ready <= 0 || !SDL_AtomicGet(&kbd->running)) {
+            continue;
+        }
+        if (FD_ISSET(kbd->wake[0], &set)) {
+            drain_wake(kbd);
+        }
+        for (int i = kbd->ndevs - 1; i >= 0; i--) {
+            if (!FD_ISSET(kbd->devs[i].fd, &set)) {
+                continue;
+            }
+            if (!read_dev(kbd, &kbd->devs[i])) {
+                /* Unplugged or switched off; a later rescan takes it again when it comes back. */
+                release_dev(kbd, i, "device gone");
+            }
+        }
+    }
+    /* No key ups are posted any more (see post_key); this only hands the devices back. */
+    release_all(kbd, "stopped");
+    kbd_unref(kbd);
+    return 0;
 }
 
 keyboard_evdev_t *keyboard_evdev_start(void) {
@@ -345,43 +645,50 @@ keyboard_evdev_t *keyboard_evdev_start(void) {
     if (kbd == NULL) {
         return NULL;
     }
-    for (int i = 0; i < KBD_EVDEV_MAX_FDS; i++) {
-        kbd->fds[i] = -1;
-    }
-    kbd->nfds = open_keyboards(kbd);
-    if (kbd->nfds <= 0) {
-        commons_log_info("Input", "Keyboard evdev: no keyboard to grab");
+    if (pipe(kbd->wake) != 0) {
+        commons_log_error("Input", "Keyboard evdev: cannot create wake pipe: %s", strerror(errno));
         free(kbd);
         return NULL;
     }
+    for (int i = 0; i < 2; i++) {
+        fcntl(kbd->wake[i], F_SETFL, fcntl(kbd->wake[i], F_GETFL) | O_NONBLOCK);
+        fcntl(kbd->wake[i], F_SETFD, FD_CLOEXEC);
+    }
+    SDL_AtomicSet(&kbd->refs, 2);
     SDL_AtomicSet(&kbd->running, 1);
+    SDL_AtomicSet(&kbd->active, 0);
     kbd->thread = SDL_CreateThread(keyboard_evdev_thread, "kbd_evdev", kbd);
     if (kbd->thread == NULL) {
         commons_log_error("Input", "Keyboard evdev: failed to create thread: %s", SDL_GetError());
-        keyboard_evdev_stop(kbd);
+        close(kbd->wake[0]);
+        close(kbd->wake[1]);
+        free(kbd);
         return NULL;
     }
     return kbd;
+}
+
+void keyboard_evdev_set_active(keyboard_evdev_t *kbd, bool active) {
+    if (kbd == NULL) {
+        return;
+    }
+    if (SDL_AtomicSet(&kbd->active, active ? 1 : 0) != (active ? 1 : 0)) {
+        poke(kbd);
+    }
 }
 
 void keyboard_evdev_stop(keyboard_evdev_t *kbd) {
     if (kbd == NULL) {
         return;
     }
+    /* This runs from the SDL event filter (session teardown is a bus action), with SDL's event
+     * queue locked. Waiting for the reader here could deadlock against an SDL_PushEvent in
+     * progress, so the reader is left to finish on its own and frees what it still uses. */
+    SDL_Thread *thread = kbd->thread;
     SDL_AtomicSet(&kbd->running, 0);
-    if (kbd->thread != NULL) {
-        SDL_WaitThread(kbd->thread, NULL);
-        kbd->thread = NULL;
-    }
-    for (int i = 0; i < kbd->nfds; i++) {
-        if (kbd->fds[i] >= 0) {
-            ioctl(kbd->fds[i], EVIOCGRAB, 0);
-            close(kbd->fds[i]);
-            kbd->fds[i] = -1;
-        }
-    }
-    commons_log_info("Input", "Keyboard evdev: released");
-    free(kbd);
+    poke(kbd);
+    SDL_DetachThread(thread);
+    kbd_unref(kbd);
 }
 
 bool keyboard_evdev_busy(const keyboard_evdev_t *kbd) {
