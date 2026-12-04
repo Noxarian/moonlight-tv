@@ -30,7 +30,7 @@ keyboard_evdev_t *keyboard_evdev_start(void);
 /** Turn capture on (grab physical keyboards, keep looking for new ones) or off (release them). Accepts NULL. */
 void keyboard_evdev_set_active(keyboard_evdev_t *kbd, bool active);
 
-/** Stop the reader thread and release the grabbed keyboards. Accepts NULL. */
+/** Stop the reader thread; it releases the grabbed keyboards as it exits, without waiting for it. Accepts NULL. */
 void keyboard_evdev_stop(keyboard_evdev_t *kbd);
 
 /** True if a grabbed keyboard produced a key recently. Accepts NULL. */

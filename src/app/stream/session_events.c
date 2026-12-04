@@ -1,10 +1,25 @@
 #include "session_events.h"
 #include "session_priv.h"
 
+#if TARGET_WEBOS
+#include "platform/webos/keyboard_evdev.h"
+#endif
+
 
 bool session_handle_input_event(session_t *session, const SDL_Event *event) {
     if (!session_accepting_input(session)) {
+#if TARGET_WEBOS
+        // Opening the overlay hands grabbed keyboards back to the TV, and the reader posts key
+        // ups for keys that were still held. They arrive with the overlay already shown, and
+        // must still reach the host or it keeps those keys pressed.
+        bool evdev_release = event->type == SDL_KEYUP && session->input.started &&
+                             keyboard_evdev_is_injected(&event->key);
+        if (!evdev_release) {
+            return false;
+        }
+#else
         return false;
+#endif
     }
     stream_input_t *input = &session->input;
     switch (event->type) {
