@@ -37,6 +37,8 @@
 #define KBD_EVDEV_RESCAN_MS 2000u
 /* A keyboard found with a key held down is taken once its keys are up; look again soon. */
 #define KBD_EVDEV_RETRY_MS 100u
+/* ...but not forever: a device that keeps reporting a key down is taken after this long. */
+#define KBD_EVDEV_DEFER_MAX_MS 3000u
 /* Stored in SDL_Keysym.unused, which SDL itself always leaves at 0. */
 #define KBD_EVDEV_MARKER 0x45564b42u /* "EVKB" */
 #define KBD_EVDEV_KEY_BYTES ((KEY_MAX / 8) + 1)
@@ -69,6 +71,8 @@ struct keyboard_evdev_t {
     int nfailed;
     bool active_applied;
     bool retry_soon;
+    /* When grabbing was first put off because of a held key (0: not waiting). */
+    Uint32 defer_since;
     Uint32 last_scan_ticks;
 
     /* Shared with the main thread. */
@@ -404,12 +408,32 @@ static bool any_key_down(int fd) {
     if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0) {
         return false;
     }
-    for (size_t i = 0; i < sizeof(keys); i++) {
-        if (keys[i] != 0) {
+    /* Only keys this reader forwards count: a stray vendor, Fn or button bit that never
+     * clears must not keep the keyboard from being taken. */
+    for (unsigned code = 0; code <= KEY_MAX; code++) {
+        if (has_bit(keys, code) && linux_key_to_scancode(code) != SDL_SCANCODE_UNKNOWN) {
             return true;
         }
     }
     return false;
+}
+
+/* A key that is down now was pressed through the compositor. Taking the device would hide
+ * its release from the compositor, which would then keep the key down (and repeating). So
+ * wait for the keys to be up, for a while; returns true when the grab should be put off. */
+static bool defer_for_held_key(keyboard_evdev_t *kbd, const char *path, const char *name) {
+    Uint32 now = SDL_GetTicks();
+    if (kbd->defer_since == 0) {
+        kbd->defer_since = now != 0 ? now : 1;
+        commons_log_info("Input", "Keyboard evdev: %s (%s) has a key down, waiting for it to be released",
+                         path, name);
+    }
+    if (SDL_TICKS_PASSED(now, kbd->defer_since + KBD_EVDEV_DEFER_MAX_MS)) {
+        commons_log_warn("Input", "Keyboard evdev: %s (%s) still reports a key down, grabbing anyway", path, name);
+        return false;
+    }
+    kbd->retry_soon = true;
+    return true;
 }
 
 /* Look at /dev/input for keyboards not taken yet. Nodes that are not keyboards are
@@ -463,6 +487,13 @@ static void scan_keyboards(keyboard_evdev_t *kbd) {
             node_add(kbd->rejected, &kbd->nrejected, node);
             continue;
         }
+        /* Checked before grabbing, so waiting for a held key never takes events away from
+         * the compositor: even a short grab would swallow a release that lands in it. */
+        bool held = any_key_down(fd);
+        if (held && defer_for_held_key(kbd, path, name)) {
+            close(fd);
+            continue;
+        }
         if (ioctl(fd, EVIOCGRAB, 1) != 0) {
             if (!warned) {
                 commons_log_warn("Input", "Keyboard evdev: EVIOCGRAB failed on %s (%s): %s", path, name,
@@ -472,13 +503,12 @@ static void scan_keyboards(keyboard_evdev_t *kbd) {
             node_add(kbd->failed, &kbd->nfailed, node);
             continue;
         }
-        /* Checked after grabbing, so no press can slip in between. A key that is down now was
-         * pressed through the compositor; taking the device would hide its release from it and
-         * leave the key stuck down (and repeating) there. Let go and try again shortly. */
-        if (any_key_down(fd)) {
+        /* Checked again for a key pressed between the first check and the grab. (A release
+         * landing in that window of a few system calls reaches only us and cannot be handed
+         * back to the compositor without uinput.) */
+        if (!held && any_key_down(fd) && defer_for_held_key(kbd, path, name)) {
             ioctl(fd, EVIOCGRAB, 0);
             close(fd);
-            kbd->retry_soon = true;
             continue;
         }
         kbd_dev_t *dev = &kbd->devs[kbd->ndevs++];
@@ -491,6 +521,9 @@ static void scan_keyboards(keyboard_evdev_t *kbd) {
     }
     closedir(dir);
 
+    if (!kbd->retry_soon) {
+        kbd->defer_since = 0;
+    }
     node_prune(kbd->rejected, &kbd->nrejected, present, npresent);
     node_prune(kbd->failed, &kbd->nfailed, present, npresent);
 }
@@ -548,6 +581,7 @@ static int keyboard_evdev_thread(void *arg) {
                 /* Probe everything again. */
                 kbd->nrejected = 0;
                 kbd->nfailed = 0;
+                kbd->defer_since = 0;
                 kbd->last_scan_ticks = 0;
                 commons_log_info("Input", "Keyboard evdev: capture on");
             } else {
